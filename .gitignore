@@ -1,0 +1,8 @@
+.DS_Store
+.env
+.env.*
+.build/
+DerivedData/
+*.xcuserdatad/
+*.xcscmblueprint
+*.xccheckout

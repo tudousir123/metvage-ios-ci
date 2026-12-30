@@ -1,0 +1,140 @@
+name: iOS Simulator Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (iOS Simulator)
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode & discover iPhone Simulator
+        id: sim
+        run: |
+          echo "Installed Xcodes:"
+          ls -d /Applications/Xcode*.app
+          NEWEST_XCODE=$(ls -d /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)
+          echo "Switching to: $NEWEST_XCODE"
+          sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer"
+          xcodebuild -version
+          SIM_UDID=$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  name = d.get("name", "")
+                  if d.get("isAvailable") and "iPhone" in name:
+                      prefer = 1 if ("SE" not in name and "mini" not in name) else 0
+                      candidates.append((runtime, prefer, name, d["udid"]))
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+          chosen = candidates[0]
+          print(f"Selected simulator: {chosen[2]} ({chosen[0]}) [{chosen[3]}]", file=sys.stderr)
+          print(chosen[3])
+          PY
+          )
+          echo "udid=$SIM_UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('Mettage.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
+
+      - name: Build & Run Unit Tests on iOS Simulator
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project Mettage.xcodeproj \
+            -scheme Mettage \
+            -configuration Debug \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "$PWD/DerivedData" \
+            -clonedSourcePackagesDirPath "$PWD/SourcePackages" \
+            -resultBundlePath "$PWD/TestResults.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            | tee xcodebuild.log
+
+      - name: Capture App Screenshots on iOS Simulator
+        if: success()
+        run: |
+          set -e
+          SIM="${{ steps.sim.outputs.udid }}"
+          APP_PATH="$PWD/DerivedData/Build/Products/Debug-iphonesimulator/Mettage.app"
+          mkdir -p "$PWD/screenshots"
+
+          xcrun simctl boot "$SIM" || true
+          xcrun simctl bootstatus "$SIM" -b
+          xcrun simctl status_bar "$SIM" override \
+            --time "9:41" \
+            --batteryState charged \
+            --batteryLevel 100 \
+            --wifiBars 3 \
+            --cellularBars 4 || true
+          xcrun simctl install "$SIM" "$APP_PATH"
+          xcrun simctl privacy "$SIM" grant location com.mettage.app || true
+          xcrun simctl privacy "$SIM" grant photos com.mettage.app || true
+
+          capture() {
+            local name="$1"
+            shift
+            xcrun simctl terminate "$SIM" com.mettage.app >/dev/null 2>&1 || true
+            sleep 1
+            xcrun simctl launch "$SIM" com.mettage.app \
+              -mettage.offlineDemoMode YES \
+              -mettageOfflineDemoSignIn \
+              -mettageLang zh-Hans \
+              "$@"
+            sleep 5
+            xcrun simctl io "$SIM" screenshot "$PWD/screenshots/${name}.png"
+            echo "Captured screenshots/${name}.png"
+          }
+
+          capture "01-feed" -mettageTab feed
+          capture "02-pet-profile" -mettageTab profile
+          capture "03-discover" -mettageTab discover
+          capture "04-map" -mettageTab map
+          capture "05-post-detail" -mettageTab feed -mettageOpenFirstPostDetail
+          capture "06-composer" -mettageTab feed -mettageOpenComposerLocation
+          xcrun simctl terminate "$SIM" com.mettage.app >/dev/null 2>&1 || true
+          ls -lh "$PWD/screenshots"
+
+      - name: Upload App Screenshots
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-screenshots
+          path: screenshots/*.png
+          retention-days: 14
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-test-results
+          path: |
+            TestResults.xcresult
+            xcodebuild.log
+          retention-days: 7
